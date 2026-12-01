@@ -284,18 +284,9 @@ cmd_new() {
   [[ $1 != lead-* ]] || die "task names starting with lead- are reserved for project leads"
   [ ! -e "$dir" ] || die "task $1 already exists: $dir"
   mkdir -p "$dir"
-  cat > "$dir/brief.md" <<EOF
-# $1
-
-## Intent
-<The user's words for this task, verbatim. Append later changes here, verbatim.>
-
-## Spec
-<Build instructions: files or areas in scope, and what is out of scope.>
-
-## Done when
-<Checkable conditions: tests that pass, questions answered.>
-EOF
+  # Lines that are a whole <placeholder> must stay that shape: spawn refuses
+  # a brief that still has one.
+  { printf '# %s\n\n' "$1"; cat "$FLEET_ROOT/herdr-core/brief.md"; } > "$dir/brief.md"
   echo "$dir/brief.md"
 }
 

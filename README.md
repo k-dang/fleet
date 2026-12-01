@@ -31,6 +31,10 @@ leads; a worker runs whichever harness its template names.
   a worker's model everywhere, edit its `command:` line; to add a kind of
   worker, add a template; then rerun the install. To use other models on one
   machine, see Install. `implement-quick` needs `pi` on `PATH`.
+- `herdr-core/brief.md`: the skeleton `fleet new` copies into each task's
+  brief. Keep each placeholder a whole `<...>` line, since `fleet spawn`
+  refuses a brief that still has one. The templates and the orchestrate skill
+  name its sections, so renaming one means editing them too.
 - `bin/fleet`: fleet's mechanics (project registry, task records,
   worktrees, agent launch, waiting, cleanup). Bash; on Windows it runs in Git
   Bash. Needs `hc`, `jq`, `git`, and `gh` on `PATH` (or `FLEET_HC` pointing at
