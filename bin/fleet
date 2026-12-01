@@ -517,6 +517,18 @@ urgent() { # <news>
   printf '%s\n' "$1" | grep -qE '^  (reply|ask):|^[a-z0-9-]+: agent '
 }
 
+# Label each live task terminal with this session's terminal as fleet.parent.
+# hc fixes a terminal's parent when it starts, so after its supervisor is
+# closed and reopened, Herdr's agents list nests the tasks by this label.
+claim_tasks() {
+  [ -n "${HC_TERMINAL_ID:-}" ] || return 0
+  local name current
+  for name in $(my_tasks); do
+    current=$("$HC" get "$name" --json 2>/dev/null | jqr '.labels["fleet.parent"] // empty') || continue
+    [ "$current" = "$HC_TERMINAL_ID" ] || "$HC" label "$name" "fleet.parent=$HC_TERMINAL_ID" >/dev/null || true
+  done
+}
+
 cmd_hook() {
   local prompt=false
   if [ "${1:-}" = --prompt ]; then prompt=true; shift; fi
@@ -536,6 +548,7 @@ cmd_hook() {
   SESSION=$(printf '%s' "$payload" | jqr '.session_id // empty')
   [ -n "$SESSION" ] || die "the hook's payload has no session_id"
   [ -n "$(my_tasks)" ] || exit 0
+  claim_tasks
   # On the user's message: hand over whatever news is waiting with it, as context.
   if $prompt; then
     out=$(unsent --mark)
