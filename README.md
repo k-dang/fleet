@@ -55,7 +55,10 @@ fleet's record of the task, and an append-only status file the worker writes
 agent runs in its own hc terminal that outlives whoever started it (hc records
 the starter as its parent, which is how Herdr nests the agents list), so closing
 any session stops nothing: work continues, its reports wait in the status files, and
-its replacement picks them up with `bin/fleet ls` and `bin/fleet wait`.
+its replacement picks them up with `bin/fleet ls` and `bin/fleet wait`. hc's
+parent never changes, so the replacement's hook labels its tasks
+`fleet.parent=<its terminal>`; an agents list that reads that label (a Herdr
+`agents` mod clone) nests them under the replacement.
 
 Nothing a worker delivers depends on a project lead remembering to report it.
 Once the project lead has handled a task's latest line (verified a PR, read a
