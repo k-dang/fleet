@@ -162,7 +162,10 @@ handling any news `bin/fleet wait --timeout 0` reports first.
 
 Turn the request into tasks. Each task is one of:
 
-- **implement**: changes code and ends in a pull request.
+- **implement**: changes code and ends in a pull request, in two stages: an
+  implement worker builds and pushes the branch, then a fresh ship worker,
+  which never saw the build, reviews it, proves it, and files the PR. A small,
+  low-ambiguity change can go in one pass instead (step 2).
 - **investigate**: read-only; ends in a report file.
 
 Name each task in kebab-case (`fix-login`). Run `bin/fleet new <name>`; it
@@ -180,8 +183,11 @@ Report a question when two readings of the request lead to different work.
 ### 2. Dispatch
 
 Pick the worker's template from `hc templates`. A template's name starts with
-its task's kind (`implement`, `implement-quick`), and its description says what it
-runs and when to use it:
+its worker's role (`implement`, `ship`, `investigate`), and its description
+says what it runs and when to use it. An implement task starts on an
+`implement` template, or on a one-pass `ship-*` variant such as `ship-quick`
+when its description fits the task; plain `ship` is started only by
+`bin/fleet next` (step 4). Pick:
 
 - The template the user asked for, by name, harness, or model. When none
   matches, report it rather than substitute another.
@@ -191,7 +197,7 @@ runs and when to use it:
 `bin/fleet spawn <name> <template> <project> [<repo>]` picks the
 repo the task works in, by path or folder name (required when the project has
 several; a change spanning repos is one task per repo), creates the worktree
-and branch `<name>` there (implement; it refuses a name whose branch already
+and branch `<name>` there (implement and ship; it refuses a name whose branch already
 exists), appends a Fleet section to the brief naming the worktree, report, and
 status files, and starts the worker. When it
 says the brief was not delivered, `hc read <name>`, report what blocks startup
@@ -205,7 +211,7 @@ brief's Intent, adjust Spec if needed, then
 ### 3. Supervise
 
 Once tasks are running, end your turn. Handle each news entry, then
-`bin/fleet ack <name>`:
+`bin/fleet ack <name>` (`bin/fleet next` acks for you):
 
 - `done:`: verify it (step 4).
 - `blocked: <question>`: answer from the brief with `hc send <name> "<answer>"`;
@@ -225,9 +231,10 @@ Once tasks are running, end your turn. Handle each news entry, then
   asked something on screen. Reply with `hc send`.
 - `review: <PR URL> <what>`: fleet watches each PR you have verified and acked,
   and writes this when it gets new review comments, failing checks, or a
-  conflict with its base. Send the worker back:
-  `hc send <name> "Your PR has <what>. Address it and push, or reply on the PR when nothing needs changing, then append a new done: line."`
-  Its new `done:` line is verified like any other (step 4).
+  conflict with its base. Run `bin/fleet next <name>`: it replaces the worker
+  with a fresh one from the task's ship template, which reads this line and
+  the PR, addresses them on the same branch, and reports a new `done:` line.
+  That line is verified like any other (step 4).
 - `closed: <PR URL>`: the PR was closed without merging. Ack it; fleet asks
   the user whether to drop or redo the work.
 - `merged: <PR URL>, but fleet clean refused: <why>`: report the refusal.
@@ -237,21 +244,25 @@ Once tasks are running, end your turn. Handle each news entry, then
 
 ### 4. Verify
 
-A worker's report is a claim. Check the evidence before you ack it:
+A worker's report is a claim. Check the evidence before you move it on. The
+role `bin/fleet ls` shows says which stage reported:
 
-- implement: read the diff (`git -C <worktree> diff <base>...HEAD`, both named
-  in the brief's Fleet section), confirm it stays within the Intent and Spec,
-  and check the PR's CI (`gh pr checks <url>`). Then check each Done when
-  condition yourself against the diff and CI. The evidence in the PR
-  description supports this but does not replace it.
+- implement (a built branch, no PR yet): read the diff
+  (`git -C <worktree> diff <base>...HEAD`, both named in the brief's Fleet
+  section) and confirm it stays within the Intent and Spec and goes after
+  every Done when condition. Leave proving it to the ship worker. When it
+  holds, `bin/fleet next <name>` hands the branch to a fresh ship worker.
+- ship (a PR): check the PR's CI (`gh pr checks <url>`), then confirm each
+  Done when condition against the diff, CI, and the evidence in the PR
+  description.
 - investigate: read the report file in full; spot-check its cited evidence.
 
 Measure against Done when. A condition you could not confirm falls short.
 When it falls short and the worker can close the gap, send the specific gap
-with `hc send <name> "<what is missing>"`, ack, and return to 3. When it holds,
-or only the user can settle what is left, ack it so fleet passes it up, and
-report anything the user should weigh with it: every condition you could not
-confirm, and any risk.
+with `hc send <name> "<what is missing>"`, ack, and return to 3. When a PR or
+report holds, or only the user can settle what is left, ack it so fleet passes
+it up, and report anything the user should weigh with it: every condition you
+could not confirm, and any risk.
 
 ### 5. Land
 

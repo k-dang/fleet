@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# fleet-verify's stand-in for a worker agent. hc runs it from the run's stub
+# templates. Like a real agent it reports its status to hc (OSC 7501), so hc
+# delivers its first message; for each message it reads the brief that message
+# names (or the last one), then appends one status line for its role:
+#   implement    commits a line to its worktree, then "done: stub built"
+#   ship         "done: https://example.invalid/pull/1 stub shipped"
+#   investigate  writes its report file, then "done: stub answer"
+# A task folder's stub-next file, when present, replaces that line once
+# (fleet-verify script <task> <line>).
+
+osc() { printf '\033]7501;state=%s:app=fleet-verify-stub\033\134' "$1"; }
+field() { sed -n "s/^- $1: //p" "$brief" | head -n 1; }
+
+brief=""
+echo "fleet-verify stub worker ready"
+osc idle
+while IFS= read -r line; do
+  named=$(printf '%s' "$line" | sed -n 's/.*Your brief is \(.*brief\.md\)\..*/\1/p')
+  [ -z "$named" ] || brief=$named
+  if [ -z "$brief" ] || [ ! -f "$brief" ]; then
+    echo "stub: no brief known; ignoring: $line"
+    osc done
+    continue
+  fi
+  osc working
+  sleep 1
+  role=$(sed -n 's/^- Role: \([a-z]*\);.*/\1/p' "$brief")
+  status=$(field "Status file")
+  next=$(dirname "$brief")/stub-next
+  if [ -s "$next" ]; then
+    out=$(cat "$next")
+    rm -f "$next"
+  else
+    case $role in
+      implement)
+        wt=$(field Worktree | sed 's/ (branch .*//')
+        if printf '%s\n' "$line" >> "$wt/stub-work.txt" \
+          && git -C "$wt" add stub-work.txt && git -C "$wt" commit -q -m "stub work"; then
+          out="done: stub built"
+        else out="failed: stub could not commit in $wt"; fi ;;
+      ship) out="done: https://example.invalid/pull/1 stub shipped" ;;
+      investigate)
+        printf '# Stub report\n\nAnswer: stub answer\n' > "$(field "Report file")"
+        out="done: stub answer" ;;
+      *) out="failed: stub worker does not know role '$role'" ;;
+    esac
+  fi
+  printf '%s\n' "$out" >> "$status"
+  echo "stub: reported $out"
+  osc done
+done

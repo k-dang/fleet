@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# fleet-verify: drive this checkout's bin/fleet against the real hc, with
+# stub workers instead of agents, in a sandbox per run. Evidence survives
+# `down`. SKILL.md in this folder explains each command.
+set -euo pipefail
+
+die() { echo "fleet-verify: $*" >&2; exit 1; }
+mixed() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
+HERE=$(mixed "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")
+FLEET=$(mixed "$(cd "$HERE/../../.." && pwd)")/bin/fleet
+ROOT=$(mixed "${FLEET_VERIFY_HOME:-$HOME/.fleet-verify}")
+HC=${FLEET_HC:-$(command -v hc || command -v hc.exe || true)}
+ROLES="implement ship investigate"
+
+templates_dir() {
+  if [ -n "${APPDATA:-}" ]; then mixed "$APPDATA/herdr-core/templates"
+  else printf '%s\n' "$HOME/.config/herdr-core/templates"; fi
+}
+
+need() {
+  [ -n "$HC" ] || die "hc not found; add it to PATH or set FLEET_HC"
+  local tool; for tool in jq git; do command -v "$tool" >/dev/null 2>&1 || die "$tool not found"; done
+}
+
+# The run named by FV_RUN: sets ID, RUN, HOME_DIR, PROJECT, EVIDENCE.
+load() {
+  [ -n "${FV_RUN:-}" ] || die "set FV_RUN to the id that fleet-verify up printed"
+  ID=$FV_RUN; RUN=$ROOT/runs/$ID
+  [ -d "$RUN" ] || die "no run $ID in $ROOT/runs"
+  HOME_DIR=$RUN/sandbox/home; PROJECT=fv$ID; EVIDENCE=$RUN/evidence
+}
+
+# bin/fleet as this run's project lead.
+fleet() {
+  FLEET_HOME=$HOME_DIR FLEET_HC=$HC CLAUDE_CODE_SESSION_ID=$PROJECT-lead HC_TERMINAL_ID= \
+    bash "$FLEET" "$@"
+}
+
+task_name() { # <short or full name>
+  case $1 in "$PROJECT"-*) printf '%s\n' "$1" ;; *) printf '%s-%s\n' "$PROJECT" "$1" ;; esac
+}
+
+run_tasks() {
+  local meta
+  for meta in "$HOME_DIR"/tasks/*/meta; do
+    [ -f "$meta" ] || continue
+    meta=$(basename "$(dirname "$meta")")
+    [[ $meta == lead-* ]] || printf '%s\n' "$meta"
+  done
+}
+
+cmd_up() {
+  need
+  local id run bash_path tpl role
+  id=$(date +%m%d%H%M%S)
+  run=$ROOT/runs/$id
+  [ ! -e "$run" ] || die "run $id already exists; retry in a second"
+  mkdir -p "$run/sandbox" "$run/evidence"
+  git init -q "$run/sandbox/repo"
+  git -C "$run/sandbox/repo" config user.name "fleet-verify"
+  git -C "$run/sandbox/repo" config user.email "fleet-verify@example.invalid"
+  git -C "$run/sandbox/repo" commit -q --allow-empty -m "fleet-verify sandbox"
+  # hc runs a template's command through sh; name this bash, since another
+  # one on PATH (WSL's, on Windows) cannot read these paths.
+  bash_path=$(mixed "$(command -v bash)")
+  tpl=$(templates_dir)
+  [ -d "$tpl" ] || die "hc templates folder not found: $tpl"
+  for role in $ROLES; do
+    printf -- '---\nname: %s-fv%s\ndescription: fleet-verify stub %s worker for run %s; fleet-verify down removes it\ncommand: "%s" "%s/stub-worker"\n---\n\nfleet-verify stub\n' \
+      "$role" "$id" "$role" "$id" "$bash_path" "$HERE" > "$tpl/$role-fv$id.md"
+    printf '%s\n' "$tpl/$role-fv$id.md" >> "$run/templates"
+  done
+  FV_RUN=$id load
+  fleet project add "$PROJECT" "$run/sandbox/repo" "fleet-verify sandbox" >/dev/null
+  # The record fleet lead writes (cmd_lead in bin/fleet), without a lead
+  # agent: this script is the lead.
+  mkdir -p "$HOME_DIR/tasks/lead-$PROJECT"
+  printf 'role=lead\nproject=%s\ncwd=%s\nseen=0\nacked_state=\nacked_turn=0\n' \
+    "$PROJECT" "$(dirname "$(dirname "$FLEET")")" > "$HOME_DIR/tasks/lead-$PROJECT/meta"
+  : > "$HOME_DIR/tasks/lead-$PROJECT/status"
+  fleet scope "$PROJECT" >/dev/null
+  echo "run $id ready; evidence goes to $EVIDENCE"
+  echo "prefix every command with: FV_RUN=$id"
+}
+
+cmd_doctor() {
+  load
+  local ok=true names role
+  need
+  echo "fleet under test: $FLEET"
+  echo "hc: $("$HC" --version 2>&1 | head -n 1)"
+  "$HC" server status >/dev/null 2>&1 && echo "hc server: up" || { echo "hc server: NOT reachable"; ok=false; }
+  names=$("$HC" templates --json | jq -r '.templates[].name' | tr -d '\r')
+  for role in $ROLES; do
+    if printf '%s\n' "$names" | grep -qx "$role-fv$ID"; then echo "template $role-fv$ID: registered"
+    else echo "template $role-fv$ID: MISSING"; ok=false; fi
+  done
+  [ -d "$HOME_DIR" ] && echo "sandbox: $RUN/sandbox" || { echo "sandbox: MISSING"; ok=false; }
+  echo "lead scope: $(fleet scope)"
+  fleet ls
+  $ok && echo "doctor: ok" || { echo "doctor: NOT ok"; return 1; }
+}
+
+cmd_new() { # <short name>
+  [ $# -eq 1 ] || die "usage: fleet-verify new <short-name>"
+  load
+  local name brief
+  name=$(task_name "$1")
+  brief=$(fleet new "$name")
+  sed -i 's/^<.*>$/fleet-verify stub task/' "$brief"
+  echo "$name"
+}
+
+cmd_spawn() { # <task> <role>
+  [ $# -eq 2 ] || die "usage: fleet-verify spawn <task> <implement|ship|investigate>"
+  load
+  run_fleet spawn "$(task_name "$1")" "$2-fv$ID" "$PROJECT"
+}
+
+# fleet next with the run's stub ship template; fleet's own default, plain
+# ship, is not a stub.
+cmd_next() { # <task>
+  [ $# -eq 1 ] || die "usage: fleet-verify next <task>"
+  load
+  run_fleet next "$(task_name "$1")" "ship-fv$ID"
+}
+
+cmd_script() { # <task> <status line>
+  [ $# -eq 2 ] || die "usage: fleet-verify script <task> '<status line>'"
+  load
+  local dir; dir=$HOME_DIR/tasks/$(task_name "$1")
+  [ -d "$dir" ] || die "no task $(task_name "$1")"
+  printf '%s\n' "$2" > "$dir/stub-next"
+}
+
+# bin/fleet as the lead, logged to the run's transcript.
+run_fleet() {
+  local out code=0
+  out=$(fleet "$@" 2>&1) || code=$?
+  { printf '$ fleet %s\n%s\n[exit %s]\n\n' "$*" "$out" "$code"; } >> "$EVIDENCE/transcript.txt"
+  printf '%s\n' "$out"
+  return "$code"
+}
+
+cmd_fleet() { load; run_fleet "$@"; }
+
+cmd_say() { # <task> <text>: answer a worker the way a lead does, with hc send
+  [ $# -eq 2 ] || die "usage: fleet-verify say <task> '<text>'"
+  load
+  "$HC" send "$(task_name "$1")" "$2" >/dev/null
+  printf '$ hc send %s %s\n\n' "$(task_name "$1")" "$2" >> "$EVIDENCE/transcript.txt"
+}
+
+cmd_snap() { # <label>
+  [ $# -eq 1 ] || die "usage: fleet-verify snap <label>"
+  load
+  local n dir name
+  n=$(find "$EVIDENCE" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+  dir=$EVIDENCE/$(printf '%02d' "$((n + 1))")-$1
+  mkdir -p "$dir"
+  fleet ls > "$dir/fleet-ls.txt" 2>&1 || true
+  fleet digest > "$dir/fleet-digest.txt" 2>&1 || true
+  cp "$HOME_DIR/tasks/lead-$PROJECT/status" "$dir/lead-status.txt"
+  for name in $(run_tasks); do
+    mkdir -p "$dir/$name"
+    cp "$HOME_DIR/tasks/$name/meta" "$HOME_DIR/tasks/$name/status" "$HOME_DIR/tasks/$name/brief.md" "$dir/$name/"
+    "$HC" get "$name" --json > "$dir/$name/hc-get.json" 2>&1 || echo '{"state":"gone"}' > "$dir/$name/hc-get.json"
+    "$HC" read --lines 40 "$name" > "$dir/$name/screen.txt" 2>&1 || true
+  done
+  echo "$dir"
+}
+
+cmd_down() {
+  load
+  local name file left
+  # A failed clean shows in the transcript, and the check below catches any
+  # terminal it left.
+  for name in $(run_tasks); do run_fleet clean "$name" --discard >/dev/null || true; done
+  if [ -f "$RUN/templates" ]; then
+    while IFS= read -r file; do rm -f "$file"; done < "$RUN/templates"
+    rm -f "$RUN/templates"
+  fi
+  rm -rf "$RUN/sandbox"
+  left=$("$HC" ls --all --json 2>/dev/null | jq -r --arg p "$PROJECT-" '.terminals[] | select((.name // "") | startswith($p)) | .name' | tr -d '\r' || true)
+  [ -z "$left" ] || die "terminals still present after down: $(echo "$left" | xargs)"
+  echo "run $ID torn down; evidence kept at $EVIDENCE"
+}
+
+case ${1:-} in
+  up) shift; cmd_up "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  new) shift; cmd_new "$@" ;;
+  spawn) shift; cmd_spawn "$@" ;;
+  next) shift; cmd_next "$@" ;;
+  script) shift; cmd_script "$@" ;;
+  say) shift; cmd_say "$@" ;;
+  fleet) shift; cmd_fleet "$@" ;;
+  snap) shift; cmd_snap "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  *) sed -n '2,4p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+     echo "commands: up | doctor | new | spawn | next | script | say | fleet | snap | down (see SKILL.md)"
+     [ -z "${1:-}" ] || exit 1 ;;
+esac

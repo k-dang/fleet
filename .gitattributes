@@ -1,3 +1,5 @@
 bin/fleet text eol=lf
 *.sh text eol=lf
 herdr-core/brief.md text eol=lf
+.agents/skills/verify-fleet/fleet-verify text eol=lf
+.agents/skills/verify-fleet/stub-worker text eol=lf
