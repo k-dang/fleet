@@ -8,7 +8,10 @@
 # the agent appends, plus the PR watch's lines; see watch_prs), and sent (news
 # a session's hook delivered and that session has not acked yet). A project
 # lead is itself a task, lead-<project>, whose status lines are its reports and
-# its workers' outcomes, for the orchestrator. README.md explains the design;
+# its workers' outcomes, for the orchestrator. A task's role is its current
+# worker's: implement (builds a branch), ship (takes a branch to a pull
+# request), or investigate (writes a report); `fleet next` moves an implement
+# task on to ship in the same worktree. README.md explains the design;
 # `fleet help` lists commands.
 set -euo pipefail
 
@@ -98,11 +101,14 @@ fleet report [--reply|--ask] <text>       pass a report to the orchestrator (pro
                                           --ask when the user must answer or act
 fleet new <name>                          create a task and print its brief path
 fleet spawn <name> <template> <project> [<repo>]
-                                          start a worker from an implement* or
+                                          start a worker from an implement*, ship*, or
                                           investigate* template on the filled-in brief in one
                                           of the project's repos, by path or folder
                                           name; required when it has several
                                           (that project's lead only)
+fleet next <name> [<template>]            replace an implement or ship task's worker with a
+                                          fresh one from a ship* template (default: ship, or
+                                          a ship task's own) in the same worktree; acks the task
 fleet relaunch <name>                     start a new agent on an existing task
 fleet wait [--timeout SECONDS]            block until a task needs this session (default 100)
 fleet ack <name>                          mark a task's news as handled
@@ -332,11 +338,10 @@ cmd_spawn() {
   need
   local name=$1 template=$2 project=$3 role dir repo cwd branch="" base="" report=""
   dir=$(task_dir "$name")
-  # A template's name starts with its role: implement-quick is an implement worker.
-  role=${template%%-*}
-  case $role in implement|investigate) ;; *) die "template must be named implement[-...] or investigate[-...]: $template" ;; esac
-  [ "$("$HC" templates | jqr --arg t "$template" 'any(.templates[]; .name == $t)')" = true ] \
-    || die "hc has no template $template; see hc templates"
+  role=$(template_role "$template")
+  case $role in implement|ship|investigate) ;; *) die "template must be named implement[-...], ship[-...], or investigate[-...]: $template" ;; esac
+  [ "$template" != ship ] || die "ship takes over a built branch: spawn on implement, then run fleet next $name"
+  need_template "$template"
   repo=$(task_repo "$project" "${4:-}")
   [ "$(scope)" = "$project" ] || die "workers for $project are started by its project lead"
   [ -f "$dir/brief.md" ] || die "no brief; run: fleet new $name"
@@ -344,7 +349,7 @@ cmd_spawn() {
   ! grep -q '^<.*>$' "$dir/brief.md" || die "brief still has placeholder lines: $dir/brief.md"
   ! "$HC" get "$name" --json >/dev/null 2>&1 || die "an hc terminal named $name already exists"
 
-  if [ "$role" = implement ]; then
+  if [ "$role" != investigate ]; then
     if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
       git -C "$repo" fetch -q origin || die "git fetch origin failed in $repo"
     fi
@@ -367,9 +372,8 @@ cmd_spawn() {
   # The brief carries everything the worker needs, its role's instructions
   # included, so a worker whose first message was lost recovers from it alone.
   {
-    printf '\n## Fleet\n- Role: %s; its instructions are in %s (skip the frontmatter)\n- Status file: %s\n' \
-      "$role" "$FLEET_ROOT/herdr-core/templates/$template.md" "$dir/status"
-    if [ "$role" = implement ]; then
+    printf '\n## Fleet\n%s\n- Status file: %s\n' "$(role_line "$role" "$template")" "$dir/status"
+    if [ "$role" != investigate ]; then
       printf -- '- Worktree: %s (branch %s, based on %s)\n' \
         "$cwd" "$branch" "$base"
     else
@@ -377,7 +381,77 @@ cmd_spawn() {
     fi
   } >> "$dir/brief.md"
 
-  launch "$name" "Your brief is $dir/brief.md. Read it in full, then do the task."
+  launch "$name" "$(brief_message "$name")"
+}
+
+# A new worker's first message.
+brief_message() { # <name>
+  printf 'Your brief is %s. Read it in full, then do the task.' "$TASKS/$1/brief.md"
+}
+
+# A template's name starts with its role: ship-quick is a ship worker. Plain
+# ship only takes over a built branch; a ship-* variant builds and ships in one
+# pass.
+template_role() { # <template>
+  printf '%s\n' "${1%%-*}"
+}
+
+need_template() { # <template>
+  [ "$("$HC" templates | jqr --arg t "$1" 'any(.templates[]; .name == $t)')" = true ] \
+    || die "hc has no template $1; see hc templates"
+}
+
+# The brief's Fleet line naming the worker's role and its instructions.
+role_line() { # <role> <template>
+  printf -- '- Role: %s; its instructions are in %s (skip the frontmatter)\n' \
+    "$1" "$FLEET_ROOT/herdr-core/templates/$2.md"
+}
+
+# Stop and remove a task's agent terminal, if it has one, so its name is free.
+remove_agent() { # <name>
+  local i
+  "$HC" get "$1" --json >/dev/null 2>&1 || return 0
+  "$HC" kill "$1" >/dev/null 2>&1 || true
+  for i in 1 2 3 4 5; do
+    "$HC" rm "$1" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  ! "$HC" get "$1" --json >/dev/null 2>&1 || die "could not remove hc terminal $1"
+}
+
+# Hand a task's branch to a fresh ship worker: after an implement worker's
+# done:, or when its PR needs work again. The new worker reads the brief and
+# the branch, not the old worker's context. Handing over handles the task's
+# news, so it acks the task without passing anything up.
+cmd_next() {
+  [ $# -eq 1 ] || [ $# -eq 2 ] || die "usage: fleet next <name> [<template>]"
+  need
+  local name=$1 template=${2:-} dir role state
+  dir=$(task_dir "$name")
+  [ -f "$dir/meta" ] || die "task $name was never spawned"
+  [ "$(scope)" = "$(meta_get "$name" project)" ] || die "$name is moved on by its project lead"
+  role=$(meta_get "$name" role)
+  case $role in implement|ship) ;; *) die "$name is a task with role $role; only implement and ship tasks go to ship" ;; esac
+  if [ -z "$template" ]; then
+    if [ "$role" = ship ]; then template=$(meta_get "$name" template); else template=ship; fi
+  fi
+  [ "$(template_role "$template")" = ship ] || die "fleet next takes a ship[-...] template: $template"
+  need_template "$template"
+  read -r state _ < <(worker "$name")
+  case $state in working|starting) die "$name is still $state; let it finish first" ;; esac
+  remove_agent "$name"
+  # Retire the old worker's last line, so its done: never reads as this ship
+  # worker's: not as a PR ready, a delivered PR to watch, or a finished worker.
+  # It goes first, since the PR watch may read the task at any moment.
+  echo "shipping: handed to a fresh $template worker" >> "$dir/status"
+  meta_set "$name" role ship
+  meta_set "$name" template "$template"
+  # The new terminal starts at turn 0 with no state acked.
+  mark_acked "$name" "" 0
+  local line; line=$(role_line ship "$template")
+  awk -v l="$line" '/^## Fleet$/ { f = 1 } f && /^- Role: / { print l; next } { print }' "$dir/brief.md" > "$dir/brief.md.tmp"
+  mv "$dir/brief.md.tmp" "$dir/brief.md"
+  launch "$name" "$(brief_message "$name")"
 }
 
 cmd_relaunch() {
@@ -388,10 +462,12 @@ cmd_relaunch() {
   [ -f "$dir/meta" ] || die "task $name was never spawned"
   read -r state _ < <(worker "$name")
   case $state in
-    gone) ;;
-    exited) "$HC" rm "$name" >/dev/null ;;
+    gone|exited) ;;
     *) die "$name is still running ($state); stop it first with: hc kill $name" ;;
   esac
+  remove_agent "$name"
+  # The new terminal starts at turn 0 with no state acked. Its news stays
+  # unhandled: relaunching acks nothing.
   meta_set "$name" acked_state ""
   meta_set "$name" acked_turn 0
   launch "$name" "You are resuming a task an earlier worker started. Your brief is $dir/brief.md. Read it in full, then check what is already done (git status, git log, the Status file) before continuing."
@@ -400,18 +476,20 @@ cmd_relaunch() {
 
 # A worker task's outcome as the orchestrator's status line, or nothing: what
 # its latest line delivered, or a permission prompt its project lead has seen.
-# A failure or a prompt is an ask: the user must decide or approve.
+# A failure or a prompt is an ask: the user must decide or approve. A built
+# branch is no outcome: its project lead hands it to ship with fleet next.
 outcome() { # <name>
-  local name=$1 last rest state
+  local name=$1 role last rest state
+  # Role first: fleet next retires a done: line before it changes the role.
+  role=$(meta_get "$name" role)
   last=$(last_status "$name")
   rest=${last#*: }
   case ${last%%:*} in
     done)
-      if [ "$(meta_get "$name" role)" = investigate ]; then
-        echo "outcome: $name: findings in $(meta_get "$name" report): $rest"
-      else
-        echo "outcome: $name: PR ready: $rest"
-      fi ;;
+      case $role in
+        investigate) echo "outcome: $name: findings in $(meta_get "$name" report): $rest" ;;
+        ship) echo "outcome: $name: PR ready: $rest" ;;
+      esac ;;
     failed) echo "ask: $name: failed: $rest" ;;
     closed) echo "ask: $name: its PR was closed without merging: $rest" ;;
     *)
@@ -561,6 +639,8 @@ cmd_hook() {
   deadline=$(( $(date +%s) + HOOK_SECONDS ))
   project=$(scope)
   while [ "$(cat "$pidfile" 2>/dev/null)" = $$ ]; do
+    # Nothing left to watch: this session's last task was cleaned.
+    [ -n "$(my_tasks)" ] || exit 0
     [ -z "$project" ] || watch_prs
     # Each task's entry wakes the session once; ack clears its sent record so the
     # task's next news wakes it again.
@@ -590,18 +670,24 @@ cmd_ack() {
   local name=$1 state turn row
   [ -f "$(task_dir "$name")/meta" ] || die "no task $name"
   read -r state turn < <(worker "$name")
-  meta_set "$name" seen "$(status_lines "$name")"
-  meta_set "$name" acked_state "$( [ "$state" = working ] || echo "$state")"
-  meta_set "$name" acked_turn "$turn"
-  # The PR watch counts review comments newer than this.
-  meta_set "$name" acked_at "$(date -u +%FT%TZ)"
-  rm -f "$TASKS/$name/sent"
+  mark_acked "$name" "$( [ "$state" = working ] || echo "$state")" "$turn"
   [ "$(meta_get "$name" role)" != lead ] || return 0
   case $state in working|starting) return 0 ;; esac
   row=$(outcome "$name")
   [ -n "$row" ] && [ "$row" != "$(meta_get "$name" passed)" ] || return 0
   tell_orchestrator "$(meta_get "$name" project)" "$row"
   meta_set "$name" passed "$row"
+}
+
+# Record a task's news as handled: every status line so far, and the worker
+# state and turn it was handled at.
+mark_acked() { # <name> <state> <turn>
+  meta_set "$1" seen "$(status_lines "$1")"
+  meta_set "$1" acked_state "$2"
+  meta_set "$1" acked_turn "$3"
+  # The PR watch counts review comments newer than this.
+  meta_set "$1" acked_at "$(date -u +%FT%TZ)"
+  rm -f "$TASKS/$1/sent"
 }
 
 
@@ -640,17 +726,17 @@ pr_news() { # <name>
 # How often, in seconds, a project lead's watch looks at each delivered PR.
 PR_POLL=${FLEET_PR_POLL:-180}
 
-# A project lead's watch over the PRs it has delivered: an implement task whose
+# A project lead's watch over the PRs it has delivered: a ship task whose
 # done: line is acked and whose worker is idle. A merged PR's task is cleaned
 # up here; anything else on a PR becomes a status line the lead hears as news:
-# closed: when it was closed unmerged, review: when it needs its worker again,
-# or merged: when fleet clean refused. Each line stops the watch on that PR
-# until its worker reports done: again and the lead acks it.
+# closed: when it was closed unmerged, review: when it needs a ship worker
+# again, or merged: when fleet clean refused. Each line stops the watch on that
+# PR until a ship worker reports done: again and the lead acks it.
 watch_prs() {
   local name now polled state url what out
   now=$(date +%s)
   for name in $(my_tasks); do
-    [ "$(meta_get "$name" role)" = implement ] || continue
+    [ "$(meta_get "$name" role)" = ship ] || continue
     [ "$(last_status "$name" | cut -d: -f1)" = done ] || continue
     ! has_news "$name" || continue
     polled=$(meta_get "$name" pr_polled)
@@ -745,18 +831,19 @@ cmd_digest() {
       failed) needs+="$row failed: $rest"$'\n' ;;
       closed) needs+="$row PR closed without merging: $rest"$'\n' ;;
       done)
-        if [ "$(meta_get "$name" role)" = investigate ]; then
-          finished+="$(landed_row "$name")"$'\n'
-        else
-          prline=$(pr_of "$name")
-          read -r pr url _ <<< "$prline"
-          case $pr in
-            MERGED) finished+="$(landed_row "$name" "$prline")"$'\n' ;;
-            OPEN) needs+="$row PR to review: $url $summary"$'\n' ;;
-            # A missing or closed PR is its project lead's to resolve.
-            *) underway+="$row done, but its PR is ${pr:-missing}${url:+ ($url)}"$'\n' ;;
-          esac
-        fi ;;
+        case $(meta_get "$name" role) in
+          investigate) finished+="$(landed_row "$name")"$'\n' ;;
+          implement) underway+="$row built, not yet handed to ship"$'\n' ;;
+          ship)
+            prline=$(pr_of "$name")
+            read -r pr url _ <<< "$prline"
+            case $pr in
+              MERGED) finished+="$(landed_row "$name" "$prline")"$'\n' ;;
+              OPEN) needs+="$row PR to review: $url $summary"$'\n' ;;
+              # A missing or closed PR is its project lead's to resolve.
+              *) underway+="$row done, but its PR is ${pr:-missing}${url:+ ($url)}"$'\n' ;;
+            esac ;;
+        esac ;;
       *)
         if [ "$state" = blocked ]; then needs+="$row worker is waiting on a prompt"$'\n'
         # The PR watch's lines are the project lead's to resolve.
@@ -781,7 +868,7 @@ cmd_clean() {
   done
   [ -n "$name" ] || die "usage: fleet clean <name> [--discard]"
   need
-  local dir role repo cwd branch base report pr="" head merged i row left
+  local dir role repo cwd branch base report pr="" head merged row left
   dir=$(task_dir "$name")
   [ -f "$dir/meta" ] || die "no task $name"
   role=$(meta_get "$name" role); repo=$(meta_get "$name" repo)
@@ -794,7 +881,7 @@ cmd_clean() {
   fi
 
   # Landed means merged PR containing every local commit, or nothing to land.
-  if [ "$role" = implement ] && [ -d "$cwd" ] && ! $discard; then
+  if [ -n "$branch" ] && [ -d "$cwd" ] && ! $discard; then
     [ -z "$(git -C "$cwd" status --porcelain)" ] \
       || die "$name has uncommitted changes in $cwd; not cleaning (--discard drops them)"
     pr=$(pr_of "$name")
@@ -812,15 +899,8 @@ cmd_clean() {
     fi
   fi
 
-  if "$HC" get "$name" --json >/dev/null 2>&1; then
-    "$HC" kill "$name" >/dev/null 2>&1 || true
-    for i in 1 2 3 4 5; do
-      "$HC" rm "$name" >/dev/null 2>&1 && break
-      sleep 1
-    done
-    ! "$HC" get "$name" --json >/dev/null 2>&1 || die "could not remove hc terminal $name"
-  fi
-  if [ "$role" = implement ]; then
+  remove_agent "$name"
+  if [ -n "$branch" ]; then
     [ ! -d "$cwd" ] || git -C "$repo" worktree remove $($discard && echo --force) "$cwd"
     ! git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null \
       || git -C "$repo" branch -q -D "$branch"
@@ -841,6 +921,7 @@ case ${1:-help} in
   report) shift; cmd_report "$@" ;;
   new) shift; cmd_new "$@" ;;
   spawn) shift; cmd_spawn "$@" ;;
+  next) shift; cmd_next "$@" ;;
   relaunch) shift; cmd_relaunch "$@" ;;
   wait) shift; cmd_wait "$@" ;;
   hook) shift; cmd_hook "$@" ;;

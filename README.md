@@ -6,10 +6,19 @@ project, which splits the work into tasks, writes each a brief, hands it to a
 **worker**, checks the evidence that comes back, and passes up plain
 outcomes. Workers make every change.
 
-Workers take one of two roles:
+Workers take one of three roles:
 
-- **implement**: works in its own git worktree and opens a pull request.
+- **implement**: builds the change in its own git worktree, checks that it
+  works, and pushes the branch.
+- **ship**: a fresh agent in that worktree that never saw the build. It
+  reviews and proves the change against the user's words and files the pull
+  request, and comes back when the PR needs work. The project lead starts it
+  with `bin/fleet next` once the build checks out. A one-pass `ship-*`
+  template, such as `ship-quick`, builds and ships a small change by itself.
 - **investigate**: read-only; answers one question in a report file.
+
+Splitting implement from ship keeps each agent's context to one job and has
+someone other than the builder prove the work.
 
 fleet currently runs its agents in [hc](https://herdr.dev) (Herdr Core)
 terminals, with Claude Code as the harness for the orchestrator and project
@@ -25,12 +34,16 @@ leads; a worker runs whichever harness its template names.
   the symlink checks out as a link.
 - `.agents/skills/digest/`: `/digest`, a catch-up on every task by project
   (`bin/fleet digest`). Linked into `.claude/skills/` the same way.
+- `.agents/skills/verify-fleet/`: proves a change to fleet against the real
+  hc. `fleet-verify` plays a project lead in a disposable sandbox with stub
+  workers in place of agents, and keeps the evidence; `features/` holds a
+  recipe per lifecycle feature. Linked into `.claude/skills/` the same way.
 - `herdr-core/templates/`: the workers as hc templates. Each name starts with
-  its role (`implement`, `implement-quick`); its `command:` line picks the harness
+  its role (`implement`, `ship`, `ship-quick`, `investigate`); its `command:` line picks the harness
   and model, and its description tells a project lead when to use it. To change
   a worker's model everywhere, edit its `command:` line; to add a kind of
   worker, add a template; then rerun the install. To use other models on one
-  machine, see Install. `implement-quick` needs `pi` on `PATH`.
+  machine, see Install. `ship-quick` needs `pi` on `PATH`.
 - `herdr-core/brief.md`: the skeleton `fleet new` copies into each task's
   brief. Keep each placeholder a whole `<...>` line, since `fleet spawn`
   refuses a brief that still has one. The templates and the orchestrate skill
@@ -72,7 +85,7 @@ A delivered PR stays watched until it lands. Every few minutes
 (`FLEET_PR_POLL`, 180 seconds) a project lead's watch looks at each PR it has
 verified: once one merges, fleet cleans up its task; new review comments,
 failing checks, or a conflict with its base become news for the project lead,
-which sends the same worker back to the PR; a PR closed unmerged reaches the
+which sends a fresh ship worker back to the PR; a PR closed unmerged reaches the
 user as a question. Reviewing on GitHub is enough to steer the work.
 
 `bin/fleet digest` says where every task stands, grouped by project: what
@@ -119,10 +132,11 @@ resolve.
 
 ## Use
 
-Tasks, worktrees, and reports live under `~/.fleet`. Trust that folder once
-in your harness (start it there and accept the prompt) so implement workers
-launch without a trust prompt; investigate workers run in the repo itself, so
-trust each repo you investigate too.
+Tasks, worktrees, and reports live under `~/.fleet`. Claude Code trusts a
+whole repository, and a worker's worktree there counts as part of its repo, so
+trust each repo a project spans once (start Claude Code in it and accept the
+prompt). Until then, the first worker in that repo stops on a trust prompt,
+which its project lead passes up for you to approve in the worker's tab.
 
 Start a session in this repo, run `/orchestrate`, and make requests. Name the
 project or let the orchestrator work it out; it registers new work as a project

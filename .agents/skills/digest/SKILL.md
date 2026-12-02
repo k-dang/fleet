@@ -42,7 +42,7 @@ words:
   review), `answer question` (asks), `decide next step` (failed), `approve
   prompt` (worker is waiting on a prompt). When an ask is a specific choice,
   name it in a few words, e.g. `pick findings`.
-- **State**: a short phrase: `working`, `starting`, `with lead`, `stalled`,
+- **State**: a short phrase: `working`, `starting`, `with lead`, `built`, `stalled`,
   `PR missing`, `PR closed`.
 - **Link**: the row's full `https://` URL or absolute report path, and nothing
   else; `-` when the row has neither. Never shorten a URL or path.
