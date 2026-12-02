@@ -250,7 +250,8 @@ role `bin/fleet ls` shows says which stage reported:
 - implement (a built branch, no PR yet): read the diff
   (`git -C <worktree> diff <base>...HEAD`, both named in the brief's Fleet
   section) and confirm it stays within the Intent and Spec and goes after
-  every Done when condition. Leave proving it to the ship worker. When it
+  every Done when condition, and that its `checked:` part exercised the
+  change, not only compiled it. Leave the full proof to the ship worker. When it
   holds, `bin/fleet next <name>` hands the branch to a fresh ship worker.
 - ship (a PR): check the PR's CI (`gh pr checks <url>`), then confirm each
   Done when condition against the diff, CI, and the evidence in the PR

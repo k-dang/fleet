@@ -8,8 +8,8 @@ outcomes. Workers make every change.
 
 Workers take one of three roles:
 
-- **implement**: builds the change in its own git worktree and pushes the
-  branch.
+- **implement**: builds the change in its own git worktree, checks that it
+  works, and pushes the branch.
 - **ship**: a fresh agent in that worktree that never saw the build. It
   reviews and proves the change against the user's words and files the pull
   request, and comes back when the PR needs work. The project lead starts it
