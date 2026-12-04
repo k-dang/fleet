@@ -16,6 +16,7 @@ Workers take one of three roles:
   with `bin/fleet next` once the build checks out. A one-pass `ship-*`
   template, such as `ship-quick`, builds and ships a small change by itself.
 - **investigate**: read-only; answers one question in a report file.
+  `investigate-quick` runs the same role on Sonnet for narrow lookups.
 
 Splitting implement from ship keeps each agent's context to one job and has
 someone other than the builder prove the work.
@@ -39,7 +40,7 @@ leads; a worker runs whichever harness its template names.
   workers in place of agents, and keeps the evidence; `features/` holds a
   recipe per lifecycle feature. Linked into `.claude/skills/` the same way.
 - `herdr-core/templates/`: the workers as hc templates. Each name starts with
-  its role (`implement`, `ship`, `ship-quick`, `investigate`); its `command:` line picks the harness
+  its role (`implement`, `ship`, `ship-quick`, `investigate`, `investigate-quick`); its `command:` line picks the harness
   and model, and its description tells a project lead when to use it. To change
   a worker's model everywhere, edit its `command:` line; to add a kind of
   worker, add a template; then rerun the install. To use other models on one
