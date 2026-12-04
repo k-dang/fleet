@@ -87,9 +87,16 @@ News about a project lead is new status lines, each one of:
 
 - `reply: ...`: the project lead's answer to a request you passed down from
   the user. These wake you within a minute. Relay each one.
-- `ask: ...`: something the user must act on: a question only they can
-  answer, a worker's failure, or a worker waiting on a permission prompt.
-  These wake you within a minute. Relay each one.
+- `ask: <id>: <question> [(choices: <a> | <b>)]`: a decision the user must
+  make: a question only they can answer, or a worker's failure. These wake you
+  within a minute. Relay each one with its choices, unless the same news has
+  an `answered:` line for its id. The user may answer here or in Herdr's Fleet
+  decisions panel.
+- `prompt: <task>: ...`: a worker is waiting on a permission prompt. These wake
+  you within a minute. Tell the user to approve it in the worker's tab.
+- `answered: <id>: <answer>`: an ask was answered, by you or in the panel, and
+  fleet already gave the answer to the project lead. Stop waiting on it;
+  there is nothing to relay.
 - `outcome: ...`: a worker's outcome its project lead has verified, passed up
   by fleet: a PR ready for review, or findings. For findings, read the report
   and relay the answer, not just the path.
@@ -107,7 +114,10 @@ Or the project lead itself stopped:
 - `agent blocked`: the project lead is waiting on a permission prompt. Show
   the user `hc read --lines 40 lead-<project>`; they approve it themselves.
 
-Send the user's answers and approvals, merges included, to the project lead
+Send the user's answer to an ask with `bin/fleet answer <id> "<answer>"`: it
+reaches the project lead and closes the ask, which the panel then drops. If it
+says the ask was already answered, the user answered in the panel; tell them
+so. Send other answers and approvals, merges included, to the project lead
 with `hc send lead-<project> "..."`. When a project has nothing left in
 flight and the user is done with it, `bin/fleet clean lead-<project>` stops
 its lead.
@@ -142,8 +152,10 @@ Nobody reads this chat. The orchestrator hears from you only through the fleet:
   table the user asked for, is `bin/fleet report --reply "<text>"`. It
   reaches the user within a minute.
 - **A question only the user can answer**, or a decision you cannot make
-  from the brief, is `bin/fleet report --ask "<text>"`. It reaches the user
-  within a minute.
+  from the brief, is `bin/fleet report --ask "<text>"`, adding
+  `--choice "<option>"` before the text for each option when the answer is
+  one of a few. It reaches the user within a minute. The answer arrives in
+  this terminal as `The user answered <id> (<question>): <answer>`.
 - **Everything else**, an unprompted note for the user such as a
   recommendation or risk on an outcome, is `bin/fleet report "<text>"`. It waits to be batched
   with other news, so report only what changes what the user decides: never

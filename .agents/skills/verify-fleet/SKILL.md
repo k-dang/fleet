@@ -34,7 +34,9 @@ Prints `run <id> ready; evidence goes to <dir>`. It creates, under
 
 - `sandbox/`: a git repo with no remote, and a `FLEET_HOME` with project
   `fv<id>` registered and its lead's task record. This script is that lead;
-  no lead agent runs.
+  no lead agent runs. A stub lead terminal, `lead-fv<id>`, stands in for the
+  lead's terminal: it prints each line typed into it, such as the answers
+  `fleet answer` delivers.
 - `evidence/`: the transcript and snapshots. Survives `down`.
 
 It also writes three hc templates, `implement-fv<id>`, `ship-fv<id>`, and
@@ -49,8 +51,9 @@ FV_RUN=<id> $V doctor
 ```
 
 Read-only. Requires: the `bin/fleet` path is this checkout's, `hc server:
-up`, all three templates `registered`, the sandbox present, and `lead scope:
-this session leads project fv<id>`, then prints `fleet ls`.
+up`, all three templates `registered`, the sandbox present, `lead scope:
+this session leads project fv<id>`, and `lead terminal: live`, then prints
+`fleet ls`.
 Ends `doctor: ok`, or `doctor: NOT ok` with exit 1. Run it first whenever a
 step misbehaves.
 
@@ -67,11 +70,18 @@ name, which `fleet` passthrough commands need.
 | `next <short>` | `fleet next` onto the run's `ship-fv<id>` (plain `fleet next` defaults to `ship`, which a run does not install) |
 | `script <short> '<line>'` | the stub's next report is `<line>` instead of its role's default, once |
 | `say <short> '<text>'` | `hc send`, as a lead answers a worker; the stub then reports again |
-| `fleet <args...>` | any `bin/fleet` command as the lead (`wait --timeout 60`, `ack <full name>`, `ls`, `digest`, `clean <full name>`) |
+| `approve <short> '<text>'` | `hc send --force`, standing in for the user approving a permission prompt in the worker's tab (`script <short> prompt` makes the stub wait on one) |
+| `fleet <args...>` | any `bin/fleet` command as the lead (`wait --timeout 60`, `ack <full name>`, `ls`, `digest`, `clean <full name>`, `report --ask`) |
+| `answer <id> '<answer>'` | `fleet answer` with no session, as the orchestrator and the decisions panel run it |
+| `lead-stop` | removes the stub lead terminal, so answers cannot be delivered |
+| `widget` | installs this checkout's decisions panel as the mod `fleet-decisions-fv<id>` and opens it in a new Herdr tab, reading the sandbox; starts the Herdr app if it is not running |
+| `press <command>` | sends the panel one of its named commands: `select-<id>`, `choose-<n>` (1-based), `send` |
+| `shot <label>` | `herdr-app shot` of the window, saved as `evidence/shot-<label>.png` |
 | `snap <label>` | a numbered evidence snapshot; prints its folder |
 
-`spawn`, `next`, and `fleet` are logged to `evidence/transcript.txt` with
-their output and exit code. After each step that starts or messages a
+`spawn`, `next`, `fleet`, and `answer` are logged to `evidence/transcript.txt`
+with their output and exit code; `say`, `approve`, `press`, and `lead-stop` are logged
+without it. After each step that starts or messages a
 worker, run `fleet wait --timeout 60` before acking: the stub takes about a
 second to report.
 
@@ -81,7 +91,8 @@ The feature recipes are in [`features/`](features/README.md).
 
 A proof is the transcript plus a `snap` taken after each state change worth
 showing. Each snapshot folder holds `fleet-ls.txt`, `fleet-digest.txt`,
-`lead-status.txt` (what the orchestrator would hear), and per task its
+`lead-status.txt` (what the orchestrator would hear), the lead's `asks/`
+records, `lead-screen.txt` (what reached the stub lead), and per task its
 `meta`, `status`, `brief.md`, `hc-get.json` (the real terminal's address,
 state, status, template), and `screen.txt`.
 
@@ -102,8 +113,11 @@ FV_RUN=<id> $V down
 ```
 
 Discards each of the run's tasks with `fleet clean --discard` (its terminal,
-worktree, and branch), deletes only the templates `up` wrote, and removes the sandbox. Keeps
-`evidence/` and prints its path. Fails if any `fv<id>-` terminal remains.
+worktree, and branch), removes the stub lead terminal, closes the panel's
+tab and removes its mod copy, closes the Herdr app if `widget` started it,
+deletes only the templates `up` wrote, and
+removes the sandbox. Keeps `evidence/` and prints its path. Fails if any
+`fv<id>-` terminal or the stub lead remains.
 Run it after every run, failed ones included.
 
 ## Helpers

@@ -7,7 +7,9 @@
 #   ship         "done: https://example.invalid/pull/1 stub shipped"
 #   investigate  writes its report file, then "done: stub answer"
 # A task folder's stub-next file, when present, replaces that line once
-# (fleet-verify script <task> <line>).
+# (fleet-verify script <task> <line>). The line "prompt" instead reports no
+# line and waits blocked, as an agent does on a permission prompt, until the
+# next message.
 
 osc() { printf '\033]7501;state=%s:app=fleet-verify-stub\033\134' "$1"; }
 field() { sed -n "s/^- $1: //p" "$brief" | head -n 1; }
@@ -31,6 +33,11 @@ while IFS= read -r line; do
   if [ -s "$next" ]; then
     out=$(cat "$next")
     rm -f "$next"
+    if [ "$out" = prompt ]; then
+      echo "stub: waiting on a permission prompt"
+      osc blocked
+      continue
+    fi
   else
     case $role in
       implement)

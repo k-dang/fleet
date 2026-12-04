@@ -2,7 +2,8 @@
 # this machine's to edit, such as a command: line naming its models. Rerun
 # after the repo's templates change: a copy you have not edited is replaced,
 # and one you have gets the repo's changes merged in (git merge-file), against
-# the version this install last copied, kept in .fleet\. install.sh is the
+# the version this install last copied, kept in .fleet\. Also installs the
+# Fleet decisions panel when the Herdr app is here. install.sh is the
 # macOS/Linux version.
 $ErrorActionPreference = "Stop"
 
@@ -42,7 +43,7 @@ foreach ($src in Get-ChildItem -LiteralPath $repo -Filter *.md -File) {
         if ($LASTEXITCODE -eq 0) {
             Write-Host "merged   $dest"
         } else {
-            Write-Warning "CONFLICT $dest: resolve the <<<<<<< markers by hand"
+            Write-Warning "CONFLICT ${dest}: resolve the <<<<<<< markers by hand"
             $conflicts = 1
         }
     }
@@ -60,5 +61,31 @@ foreach ($old in Get-ChildItem -LiteralPath $base -Filter *.md -File) {
         Write-Host "kept     ${dest}: the repo dropped it, but it was edited here; delete it if unneeded"
     }
     Remove-Item -LiteralPath $old.FullName
+}
+
+# The Fleet decisions panel, when the Herdr app is installed: fleet's own mod,
+# replaced whole on every install, with a config.json saying where fleet is.
+# fleet runs in Git Bash; the panel names it, since the bash first on PATH can
+# be WSL's.
+$app = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME ".config/herdr-app" }
+if (Test-Path -LiteralPath $app) {
+    $mod = Join-Path $app "mods/fleet-decisions"
+    New-Item -ItemType Directory -Path $mod -Force | Out-Null
+    foreach ($file in "main.js", "mod.json") {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "herdr-app/mods/fleet-decisions/$file") -Destination $mod -Force
+    }
+    $bash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) "bin/bash.exe"
+    if (-not (Test-Path -LiteralPath $bash)) { throw "Git Bash not found at $bash; fleet needs Git for Windows." }
+    $fleetHome = if ($env:FLEET_HOME) { $env:FLEET_HOME } else { Join-Path $HOME ".fleet" }
+    $config = [ordered]@{
+        bash  = $bash -replace '\\', '/'
+        fleet = (Join-Path $PSScriptRoot "bin/fleet") -replace '\\', '/'
+        home  = $fleetHome -replace '\\', '/'
+    } | ConvertTo-Json
+    # Without a byte-order mark, which the panel's JSON.parse rejects.
+    [IO.File]::WriteAllText((Join-Path $mod "config.json"), $config)
+    Write-Host "panel    $mod"
+} else {
+    Write-Host "skipped  the Fleet decisions panel: no Herdr app at $app"
 }
 exit $conflicts

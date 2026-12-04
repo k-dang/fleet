@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Fleet decisions",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "fleet-decisions" },
+      "words": "fleet asks questions answer"
+    }
+  ]
+}

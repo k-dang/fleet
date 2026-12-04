@@ -8,10 +8,13 @@ die() { echo "fleet-verify: $*" >&2; exit 1; }
 mixed() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
 HERE=$(mixed "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")
-FLEET=$(mixed "$(cd "$HERE/../../.." && pwd)")/bin/fleet
+REPO=$(mixed "$(cd "$HERE/../../.." && pwd)")
+FLEET=$REPO/bin/fleet
 ROOT=$(mixed "${FLEET_VERIFY_HOME:-$HOME/.fleet-verify}")
 HC=${FLEET_HC:-$(command -v hc || command -v hc.exe || true)}
 ROLES="implement ship investigate"
+MOD_SRC=$REPO/herdr-app/mods/fleet-decisions
+APP_HOME=$(mixed "${HERDR_APP_HOME:-$HOME/.config/herdr-app}")
 
 templates_dir() {
   if [ -n "${APPDATA:-}" ]; then mixed "$APPDATA/herdr-core/templates"
@@ -23,17 +26,19 @@ need() {
   local tool; for tool in jq git; do command -v "$tool" >/dev/null 2>&1 || die "$tool not found"; done
 }
 
-# The run named by FV_RUN: sets ID, RUN, HOME_DIR, PROJECT, EVIDENCE.
+# The run named by FV_RUN: sets ID, RUN, HOME_DIR, PROJECT, LEAD, MOD, EVIDENCE.
 load() {
   [ -n "${FV_RUN:-}" ] || die "set FV_RUN to the id that fleet-verify up printed"
   ID=$FV_RUN; RUN=$ROOT/runs/$ID
   [ -d "$RUN" ] || die "no run $ID in $ROOT/runs"
-  HOME_DIR=$RUN/sandbox/home; PROJECT=fv$ID; EVIDENCE=$RUN/evidence
+  HOME_DIR=$RUN/sandbox/home; PROJECT=fv$ID; LEAD=lead-fv$ID; MOD=fleet-decisions-fv$ID
+  EVIDENCE=$RUN/evidence
 }
 
-# bin/fleet as this run's project lead.
+# bin/fleet as this run's project lead, or with FV_SESSION= as no session, the
+# way the orchestrator and the decisions panel run it.
 fleet() {
-  FLEET_HOME=$HOME_DIR FLEET_HC=$HC CLAUDE_CODE_SESSION_ID=$PROJECT-lead HC_TERMINAL_ID= \
+  FLEET_HOME=$HOME_DIR FLEET_HC=$HC CLAUDE_CODE_SESSION_ID=${FV_SESSION-$PROJECT-lead} HC_TERMINAL_ID= \
     bash "$FLEET" "$@"
 }
 
@@ -77,9 +82,14 @@ cmd_up() {
   # agent: this script is the lead.
   mkdir -p "$HOME_DIR/tasks/lead-$PROJECT"
   printf 'role=lead\nproject=%s\ncwd=%s\nseen=0\nacked_state=\nacked_turn=0\n' \
-    "$PROJECT" "$(dirname "$(dirname "$FLEET")")" > "$HOME_DIR/tasks/lead-$PROJECT/meta"
+    "$PROJECT" "$REPO" > "$HOME_DIR/tasks/lead-$PROJECT/meta"
   : > "$HOME_DIR/tasks/lead-$PROJECT/status"
   fleet scope "$PROJECT" >/dev/null
+  # A stand-in for the lead's terminal, where fleet answer types the user's
+  # answers: it prints each line it receives.
+  "$HC" run --bg --json --no-parent --name "$LEAD" --cwd "$run/sandbox" -- "$bash_path" -c \
+    'echo "stub lead ready"; while IFS= read -r line; do printf "lead heard: %s\n" "$line"; done' >/dev/null \
+    || die "could not start the stub lead terminal $LEAD"
   echo "run $id ready; evidence goes to $EVIDENCE"
   echo "prefix every command with: FV_RUN=$id"
 }
@@ -98,6 +108,9 @@ cmd_doctor() {
   done
   [ -d "$HOME_DIR" ] && echo "sandbox: $RUN/sandbox" || { echo "sandbox: MISSING"; ok=false; }
   echo "lead scope: $(fleet scope)"
+  if [ "$("$HC" get "$LEAD" --json 2>/dev/null | jq -r '.state' | tr -d '\r')" = live ]; then
+    echo "lead terminal: live"
+  else echo "lead terminal: NOT live"; ok=false; fi
   fleet ls
   $ok && echo "doctor: ok" || { echo "doctor: NOT ok"; return 1; }
 }
@@ -145,11 +158,82 @@ run_fleet() {
 
 cmd_fleet() { load; run_fleet "$@"; }
 
+cmd_answer() { # <id> <answer>
+  [ $# -eq 2 ] || die "usage: fleet-verify answer <id> '<answer>'"
+  load
+  FV_SESSION= run_fleet answer "$@"
+}
+
+# The run's lead terminal goes away, so answers cannot be delivered.
+cmd_lead_stop() {
+  load
+  "$HC" kill "$LEAD" >/dev/null 2>&1 || true
+  local i; for i in 1 2 3 4 5; do "$HC" rm "$LEAD" >/dev/null 2>&1 && break; sleep 1; done
+  ! "$HC" get "$LEAD" --json >/dev/null 2>&1 || die "could not remove $LEAD"
+  printf '$ hc kill %s; hc rm %s\n\n' "$LEAD" "$LEAD" >> "$EVIDENCE/transcript.txt"
+  echo "stopped $LEAD"
+}
+
+# This checkout's decisions panel, installed as the run's own mod and opened in
+# a new tab, reading the sandbox. Starts the Herdr app when it is not running,
+# and records that, so down closes only a window this run opened.
+cmd_widget() {
+  load
+  local dest=$APP_HOME/mods/$MOD out props i
+  if ! herdr-app status >/dev/null 2>&1; then
+    if command -v cmd.exe >/dev/null 2>&1; then
+      MSYS_NO_PATHCONV=1 cmd.exe /c start "" herdr-app >/dev/null
+    else
+      nohup herdr-app >/dev/null 2>&1 &
+    fi
+    for i in $(seq 1 30); do herdr-app status >/dev/null 2>&1 && break; sleep 1; done
+    herdr-app status >/dev/null 2>&1 || die "could not start the Herdr app"
+    : > "$RUN/herdr-started"
+  fi
+  mkdir -p "$dest"
+  cp "$MOD_SRC/main.js" "$dest/"
+  # Its palette entry would open the user's own panel, not this copy.
+  jq 'del(.palette)' "$MOD_SRC/mod.json" > "$dest/mod.json"
+  herdr-app check "$dest" || die "herdr-app check failed on $dest"
+  props=$(jq -nc --arg home "$HOME_DIR" --arg fleet "$FLEET" --arg bash "$(mixed "$(command -v bash)")" \
+    '{home: $home, fleet: $fleet, bash: $bash}')
+  # Herdr may still be discovering the mod just installed.
+  for i in 1 2 3 4 5; do
+    out=$(herdr-app do tab.new "$(jq -nc --arg mod "$MOD" --arg name "$MOD" --argjson props "$props" \
+      '{name: $name, mod: $mod, props: $props}')" 2>&1) && break
+    sleep 1
+  done
+  printf '%s\n' "$out" | jq -er '.tab' > "$RUN/widget-tab" || die "could not open $MOD: $out"
+  echo "opened $MOD in tab $(cat "$RUN/widget-tab")"
+}
+
+cmd_press() { # <command>
+  [ $# -eq 1 ] || die "usage: fleet-verify press <select-<id>|choose-<n>|send>"
+  load
+  herdr-app do "$MOD.$1" >/dev/null || die "herdr-app do $MOD.$1 failed"
+  printf '$ press %s\n\n' "$1" >> "$EVIDENCE/transcript.txt"
+}
+
+cmd_shot() { # <label>
+  [ $# -eq 1 ] || die "usage: fleet-verify shot <label>"
+  load
+  herdr-app shot "$EVIDENCE/shot-$1.png"
+}
+
 cmd_say() { # <task> <text>: answer a worker the way a lead does, with hc send
   [ $# -eq 2 ] || die "usage: fleet-verify say <task> '<text>'"
   load
   "$HC" send "$(task_name "$1")" "$2" >/dev/null
   printf '$ hc send %s %s\n\n' "$(task_name "$1")" "$2" >> "$EVIDENCE/transcript.txt"
+}
+
+# The user approving a worker's permission prompt in its tab: hc send refuses
+# to type into a blocked terminal unless forced.
+cmd_approve() { # <task> <text>
+  [ $# -eq 2 ] || die "usage: fleet-verify approve <task> '<text>'"
+  load
+  "$HC" send --force "$(task_name "$1")" "$2" >/dev/null
+  printf '$ hc send --force %s %s\n\n' "$(task_name "$1")" "$2" >> "$EVIDENCE/transcript.txt"
 }
 
 cmd_snap() { # <label>
@@ -162,6 +246,8 @@ cmd_snap() { # <label>
   fleet ls > "$dir/fleet-ls.txt" 2>&1 || true
   fleet digest > "$dir/fleet-digest.txt" 2>&1 || true
   cp "$HOME_DIR/tasks/lead-$PROJECT/status" "$dir/lead-status.txt"
+  [ ! -d "$HOME_DIR/tasks/lead-$PROJECT/asks" ] || cp -r "$HOME_DIR/tasks/lead-$PROJECT/asks" "$dir/asks"
+  "$HC" read --lines 40 "$LEAD" > "$dir/lead-screen.txt" 2>&1 || true
   for name in $(run_tasks); do
     mkdir -p "$dir/$name"
     cp "$HOME_DIR/tasks/$name/meta" "$HOME_DIR/tasks/$name/status" "$HOME_DIR/tasks/$name/brief.md" "$dir/$name/"
@@ -177,12 +263,23 @@ cmd_down() {
   # A failed clean shows in the transcript, and the check below catches any
   # terminal it left.
   for name in $(run_tasks); do run_fleet clean "$name" --discard >/dev/null || true; done
+  cmd_lead_stop >/dev/null || true
+  if [ -f "$RUN/widget-tab" ]; then
+    herdr-app do tab.close "$(jq -nc --arg id "$(cat "$RUN/widget-tab")" '{id: $id, confirmed: true}')" >/dev/null || true
+    rm -f "$RUN/widget-tab"
+  fi
+  rm -rf "${APP_HOME:?}/mods/$MOD"
+  if [ -f "$RUN/herdr-started" ]; then
+    herdr-app do window.close >/dev/null || true
+    rm -f "$RUN/herdr-started"
+  fi
   if [ -f "$RUN/templates" ]; then
     while IFS= read -r file; do rm -f "$file"; done < "$RUN/templates"
     rm -f "$RUN/templates"
   fi
   rm -rf "$RUN/sandbox"
-  left=$("$HC" ls --all --json 2>/dev/null | jq -r --arg p "$PROJECT-" '.terminals[] | select((.name // "") | startswith($p)) | .name' | tr -d '\r' || true)
+  left=$("$HC" ls --all --json 2>/dev/null | jq -r --arg p "$PROJECT-" --arg lead "$LEAD" \
+    '.terminals[] | select((.name // "") | startswith($p) or . == $lead) | .name' | tr -d '\r' || true)
   [ -z "$left" ] || die "terminals still present after down: $(echo "$left" | xargs)"
   echo "run $ID torn down; evidence kept at $EVIDENCE"
 }
@@ -195,10 +292,16 @@ case ${1:-} in
   next) shift; cmd_next "$@" ;;
   script) shift; cmd_script "$@" ;;
   say) shift; cmd_say "$@" ;;
+  approve) shift; cmd_approve "$@" ;;
   fleet) shift; cmd_fleet "$@" ;;
+  answer) shift; cmd_answer "$@" ;;
+  lead-stop) shift; cmd_lead_stop "$@" ;;
+  widget) shift; cmd_widget "$@" ;;
+  press) shift; cmd_press "$@" ;;
+  shot) shift; cmd_shot "$@" ;;
   snap) shift; cmd_snap "$@" ;;
   down) shift; cmd_down "$@" ;;
   *) sed -n '2,4p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-     echo "commands: up | doctor | new | spawn | next | script | say | fleet | snap | down (see SKILL.md)"
+     echo "commands: up | doctor | new | spawn | next | script | say | approve | fleet | answer | lead-stop | widget | press | shot | snap | down (see SKILL.md)"
      [ -z "${1:-}" ] || exit 1 ;;
 esac

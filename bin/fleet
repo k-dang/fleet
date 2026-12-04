@@ -96,9 +96,13 @@ fleet project ls                          list registered projects
 fleet scope [<project>]                   make this session the project's lead, or
                                           say which role this session has
 fleet lead <project>                      start the project's lead (orchestrator only)
-fleet report [--reply|--ask] <text>       pass a report to the orchestrator (project lead only);
+fleet report [--reply|--ask [--choice <c>]...] <text>
+                                          pass a report to the orchestrator (project lead only);
                                           --reply to answer a request it passed down,
-                                          --ask when the user must answer or act
+                                          --ask when the user must answer or act, offering
+                                          any choices; prints the ask's id
+fleet answer <id> <answer>                deliver the user's answer to an ask to its
+                                          project lead (orchestrator or decisions panel)
 fleet new <name>                          create a task and print its brief path
 fleet spawn <name> <template> <project> [<repo>]
                                           start a worker from an implement*, ship*, or
@@ -267,20 +271,77 @@ cmd_lead() {
 # request it passed down) or --ask (a question for the user); otherwise it
 # waits to be batched with other news (see cmd_hook).
 cmd_report() {
-  local kind=report
+  local kind=report usage="usage: fleet report [--reply|--ask [--choice <c>]...] <text>"
+  local -a choices=()
   case ${1:-} in --reply) kind=reply; shift ;; --ask) kind=ask; shift ;; esac
-  [ $# -ge 1 ] || die "usage: fleet report [--reply|--ask] <text>"
+  while [ "${1:-}" = --choice ]; do
+    [ "$kind" = ask ] && [ -n "${2:-}" ] || die "$usage"
+    choices+=("$2"); shift 2
+  done
+  [ $# -ge 1 ] || die "$usage"
   local project; project=$(scope)
   [ -n "$project" ] || die "only a project lead reports; the orchestrator talks to the user"
-  tell_orchestrator "$project" "$kind: $*"
+  tell_orchestrator "$project" "$kind" "$*" ${choices[@]+"${choices[@]}"}
 }
 
-# Append a line to the project lead's status file, where the orchestrator's
-# hook sees it. A reply: line answers the user's request and an ask: line is
-# one the user must act on; both wake the orchestrator at once. report: and
-# outcome: lines wait to be batched.
-tell_orchestrator() { # <project> <line>
-  printf '%s\n' "$2" >> "$TASKS/lead-$1/status"
+# Append a "<kind>: <text>" line to the project lead's status file, where the
+# orchestrator's hook sees it. A reply: line answers the user's request, an
+# ask: line is a decision the user must make, and a prompt: line is a worker
+# waiting on a permission prompt; these wake the orchestrator at once.
+# report:, outcome: and answered: lines wait to be batched.
+#
+# An ask is a decision only the user can make, so it also gets a record,
+# asks/<n>.json in the project lead's task folder: the id <project>-<n>, the
+# question, the choices offered (possibly none), and the answer once given
+# (cmd_answer). The Fleet decisions panel lists the open ones. Only the
+# project's lead files asks, so numbering cannot race; the last number lives
+# outside the lead's task folder, so a cleaned and restarted lead never reuses
+# an id a late answer could still name. Prints an ask's id.
+tell_orchestrator() { # <project> <kind> <text> [<choice>...]
+  local project=$1 kind=$2 text=$3 dir n choices="" last=$FLEET_HOME/ask-ids/$1
+  shift 3
+  if [ "$kind" = ask ]; then
+    dir=$TASKS/lead-$project/asks
+    mkdir -p "$dir" "$(dirname "$last")"
+    n=$(( $(cat "$last" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$last.tmp"
+    mv "$last.tmp" "$last"
+    # Written whole, then moved, so the panel never reads half a record. Git
+    # Bash would rewrite a value like /health as a path on its way to jq.
+    MSYS_NO_PATHCONV=1 jq -n --arg id "$project-$n" --arg question "$text" --arg asked "$(date -u +%FT%TZ)" \
+      '{id: $id, question: $question, choices: $ARGS.positional,
+        asked: $asked, answer: null, answered: null}' --args -- "$@" > "$dir/$n.json.tmp"
+    mv "$dir/$n.json.tmp" "$dir/$n.json"
+    if [ $# -gt 0 ]; then printf -v choices '%s | ' "$@"; choices=" (choices: ${choices% | })"; fi
+    text="$project-$n: $text$choices"
+    echo "$project-$n"
+  fi
+  printf '%s: %s\n' "$kind" "$text" >> "$TASKS/lead-$project/status"
+}
+
+# The user's answer to an ask, from the orchestrator or the decisions panel.
+# It is typed into the project lead's terminal first, so an answer that cannot
+# be delivered leaves the ask open; then recorded, and an answered: line tells
+# the orchestrator not to ask again.
+cmd_answer() {
+  [ $# -eq 2 ] && [ -n "$2" ] || die "usage: fleet answer <id> <answer>"
+  need
+  local id=$1 answer=${2//$'\n'/ } project n file question err msg
+  project=${id%-*}; n=${id##*-}
+  file=$TASKS/lead-$project/asks/$n.json
+  [[ $n =~ ^[0-9]+$ ]] && [ -f "$file" ] || die "no ask $id"
+  [ -z "$(jqr '.answered // empty' "$file")" ] || die "$id was already answered: $(jqr .answer "$file")"
+  question=$(jqr .question "$file")
+  if ! err=$("$HC" send "lead-$project" "The user answered $id ($question): $answer" 2>&1 >/dev/null); then
+    # hc reports errors as JSON; keep its message, else what it printed.
+    msg=$(printf '%s' "$err" | jqr '.error.message // empty' 2>/dev/null) || true
+    die "could not deliver the answer to lead-$project (${msg:-$err}); $id is still open"
+  fi
+  MSYS_NO_PATHCONV=1 jq --arg answer "$answer" --arg answered "$(date -u +%FT%TZ)" \
+    '.answer = $answer | .answered = $answered' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+  tell_orchestrator "$project" answered "$id: $answer"
+  echo "answered $id"
 }
 
 
@@ -476,12 +537,21 @@ cmd_relaunch() {
 
 # A worker task's outcome as the orchestrator's status line, or nothing: what
 # its latest line delivered, or a permission prompt its project lead has seen.
-# A failure or a prompt is an ask: the user must decide or approve. A built
-# branch is no outcome: its project lead hands it to ship with fleet next.
+# A failure is an ask: the user must decide. A prompt is the user's to approve
+# in the worker's tab, so it has no answer to record. A built branch is no
+# outcome: its project lead hands it to ship with fleet next.
 outcome() { # <name>
   local name=$1 role last rest state
   # Role first: fleet next retires a done: line before it changes the role.
   role=$(meta_get "$name" role)
+  # A prompt comes first: the worker is stuck now, whatever it last reported.
+  if [ "$(meta_get "$name" acked_state)" = blocked ]; then
+    read -r state _ < <(worker "$name")
+    if [ "$state" = blocked ]; then
+      echo "prompt: $name: worker is waiting on a permission prompt"
+      return
+    fi
+  fi
   last=$(last_status "$name")
   rest=${last#*: }
   case ${last%%:*} in
@@ -492,10 +562,6 @@ outcome() { # <name>
       esac ;;
     failed) echo "ask: $name: failed: $rest" ;;
     closed) echo "ask: $name: its PR was closed without merging: $rest" ;;
-    *)
-      [ "$(meta_get "$name" acked_state)" = blocked ] || return 0
-      read -r state _ < <(worker "$name")
-      [ "$state" != blocked ] || echo "ask: $name: worker is waiting on a permission prompt" ;;
   esac
 }
 
@@ -589,10 +655,10 @@ unsent() { # [--mark]
   done
 }
 
-# Whether news needs the orchestrator now: a reply: or ask: line, or a stopped
-# lead.
+# Whether news needs the orchestrator now: a reply:, ask: or prompt: line, or
+# a stopped lead.
 urgent() { # <news>
-  printf '%s\n' "$1" | grep -qE '^  (reply|ask):|^[a-z0-9-]+: agent '
+  printf '%s\n' "$1" | grep -qE '^  (reply|ask|prompt):|^[a-z0-9-]+: agent '
 }
 
 # Label each live task terminal with this session's terminal as fleet.parent.
@@ -667,16 +733,26 @@ cmd_hook() {
 cmd_ack() {
   [ $# -eq 1 ] || die "usage: fleet ack <name>"
   need
-  local name=$1 state turn row
+  local name=$1 state turn row since
   [ -f "$(task_dir "$name")/meta" ] || die "no task $name"
   read -r state turn < <(worker "$name")
   mark_acked "$name" "$( [ "$state" = working ] || echo "$state")" "$turn"
   [ "$(meta_get "$name" role)" != lead ] || return 0
   case $state in working|starting) return 0 ;; esac
   row=$(outcome "$name")
-  [ -n "$row" ] && [ "$row" != "$(meta_get "$name" passed)" ] || return 0
-  tell_orchestrator "$(meta_get "$name" project)" "$row"
-  meta_set "$name" passed "$row"
+  case $row in
+    "") return 0 ;;
+    # Each wait on a prompt passes up once, even when its text repeats: hc
+    # stamps every status change.
+    prompt:*)
+      since=$("$HC" get "$name" --json | jqr '.status_ms // 0')
+      [ "$since" != "$(meta_get "$name" prompted)" ] || return 0
+      meta_set "$name" prompted "$since" ;;
+    *)
+      [ "$row" != "$(meta_get "$name" passed)" ] || return 0
+      meta_set "$name" passed "$row" ;;
+  esac
+  tell_orchestrator "$(meta_get "$name" project)" "${row%%: *}" "${row#*: }" >/dev/null
 }
 
 # Record a task's news as handled: every status line so far, and the worker
@@ -919,6 +995,7 @@ case ${1:-help} in
   scope) shift; cmd_scope "$@" ;;
   lead) shift; cmd_lead "$@" ;;
   report) shift; cmd_report "$@" ;;
+  answer) shift; cmd_answer "$@" ;;
   new) shift; cmd_new "$@" ;;
   spawn) shift; cmd_spawn "$@" ;;
   next) shift; cmd_next "$@" ;;

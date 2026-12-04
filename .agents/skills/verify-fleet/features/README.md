@@ -35,3 +35,4 @@ needs more than the baseline), and `Gotchas`.
 - [PR sent back](./pr-sent-back.md): a `review:` line sending a fresh ship worker of the same template back to the PR.
 - [Blocked and failed](./blocked-and-failed.md): a worker's question answered in place, and a failure passed up as an ask.
 - [Digest and clean](./digest-and-clean.md): where tasks stand, and clean refusing unlanded work.
+- [Ask and answer](./ask-and-answer.md): a lead's ask with choices, answered with `fleet answer` or in Herdr's Fleet decisions panel.

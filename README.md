@@ -53,6 +53,9 @@ leads; a worker runs whichever harness its template names.
   worktrees, agent launch, waiting, cleanup). Bash; on Windows it runs in Git
   Bash. Needs `hc`, `jq`, `git`, and `gh` on `PATH` (or `FLEET_HC` pointing at
   `hc`).
+- `herdr-app/mods/fleet-decisions/`: the Fleet decisions panel, a Herdr app
+  mod listing every open ask, where you answer by picking a choice or typing.
+  The install copies it into the Herdr app's `mods/` folder.
 
 ## How it holds together
 
@@ -82,6 +85,12 @@ with `bin/fleet report` for an unprompted note, `bin/fleet report --reply` to
 answer a request the top lead passed down, or `bin/fleet report --ask` for a
 question only the user can answer.
 
+An ask, whether a project lead's question or a failure fleet passes up, is
+kept as a record with any choices offered (`--ask --choice <a>`). You answer
+in the orchestrator's chat or in the Fleet decisions panel; either way
+`bin/fleet answer` delivers the answer to the project lead and tells the
+orchestrator, so it does not ask again.
+
 A delivered PR stays watched until it lands. Every few minutes
 (`FLEET_PR_POLL`, 180 seconds) a project lead's watch looks at each PR it has
 verified: once one merges, fleet cleans up its task; new review comments,
@@ -104,7 +113,8 @@ workers. Each session keeps its watch, and which role it has, in
 To keep the user's conversation quiet, the watch holds news until it settles
 (`FLEET_SETTLE`, 60 seconds), so a burst wakes a session once. For the
 top lead, only a `reply:` line (a project lead's answer to the user's request),
-an `ask:` line (a question, failure, or permission prompt), or a stopped
+an `ask:` line (a question or failure), a `prompt:` line (a worker waiting on a
+permission prompt), or a stopped
 project lead wakes it that soon. PRs ready, findings, and reports wait
 until the fleet has been quiet for `FLEET_BATCH` (20 minutes), unless the user
 writes first: a `UserPromptSubmit` hook (`bin/fleet hook --prompt`) hands
@@ -130,6 +140,13 @@ templates change, rerun the install to sync. It replaces a copy you have not
 edited and merges the repo's changes into one you have (`git merge-file`). When
 both changed the same lines, it leaves conflict markers in the copy for you to
 resolve.
+
+When the Herdr app is installed, the install also puts the Fleet decisions
+panel in its `mods/` folder (`~/.config/herdr-app/mods/fleet-decisions`), with a
+`config.json` saying where this checkout's fleet is. The panel is fleet's:
+each install replaces it whole. Open it
+from Herdr's command palette with Fleet decisions; it splits in beside the
+focused pane.
 
 ## Use
 
